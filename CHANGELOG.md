@@ -1,3 +1,11 @@
+# Unreleased
+
+## Bugfixes
+
+- Bound and cancel WinRT GATT operations that the Windows Bluetooth service can leave pending
+  forever after an unexpected link drop, instead of awaiting some of them without a limit
+- Close the `GattSession` opened for each Windows device when the device is dropped
+
 # 0.12.0 (2026-03-08)
 
 ## Features
