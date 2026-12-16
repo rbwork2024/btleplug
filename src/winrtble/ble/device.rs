@@ -28,16 +28,6 @@ use windows::{
     Foundation::TypedEventHandler,
 };
 
-/// Timeout for uncached GATT operations before falling back to cached mode.
-/// Some Windows BLE drivers hang indefinitely on uncached requests (see #325).
-///
-/// Raised from 5 seconds: on the first connection after an unexpected link drop, a *healthy*
-/// uncached characteristic query can take well over 5 seconds while Windows re-validates the
-/// GATT database. Falling back too eagerly makes things worse rather than better, because the
-/// abandoned uncached query keeps holding the device (see `await_or_cancel`) and the cached
-/// fallback then blocks behind it.
-const GATT_CACHE_TIMEOUT: Duration = Duration::from_secs(12);
-
 /// Bound on a full GATT service query.
 ///
 /// Well above the slowest healthy discovery observed (a couple of seconds). A query still
@@ -45,12 +35,9 @@ const GATT_CACHE_TIMEOUT: Duration = Duration::from_secs(12);
 /// `await_or_cancel`, and the caller is better off being told so.
 const GATT_SERVICES_TIMEOUT: Duration = Duration::from_secs(18);
 
-/// Bound on the cached-mode fallback queries.
-///
-/// These are answered from the system's cache and are normally instant, but on a device in the
-/// hung state they block exactly like the uncached originals, and unbounded they park the
-/// caller indefinitely.
-const GATT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on a characteristic or descriptor query, and on opening a device or session. All of them
+/// normally take well under a second.
+const GATT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Awaits a WinRT GATT operation, cancelling it if it exceeds `limit`.
 ///
@@ -108,7 +95,7 @@ impl BLEDevice {
     ) -> Result<Self> {
         let async_op = BluetoothLEDevice::FromBluetoothAddressAsync(address.into())
             .map_err(|_| Error::DeviceNotFound)?;
-        let device = await_or_cancel("FromBluetoothAddressAsync", async_op, GATT_FALLBACK_TIMEOUT)
+        let device = await_or_cancel("FromBluetoothAddressAsync", async_op, GATT_QUERY_TIMEOUT)
             .await
             .map_err(|_| Error::DeviceNotFound)?;
 
@@ -117,7 +104,7 @@ impl BLEDevice {
         let gatt_session = await_or_cancel(
             "GattSession::FromDeviceIdAsync",
             async_op,
-            GATT_FALLBACK_TIMEOUT,
+            GATT_QUERY_TIMEOUT,
         )
         .await
         .map_err(|_| Error::DeviceNotFound)?;
@@ -197,30 +184,16 @@ impl BLEDevice {
     pub async fn get_characteristics(
         service: &GattDeviceService,
     ) -> Result<Vec<GattCharacteristic>> {
-        let uncached_op =
-            service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?;
-        let async_result = match timeout(GATT_CACHE_TIMEOUT, uncached_op.clone().into_future())
-            .await
-        {
-            Ok(result) => result?,
-            Err(_) => {
-                warn!("Uncached characteristic discovery timed out, falling back to cached mode");
-                // Cancel the abandoned query before falling back, or it goes on holding the
-                // device open and the cached call below blocks behind it. See `await_or_cancel`
-                // for why the cancel itself needs a blocking thread.
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = uncached_op.Cancel() {
-                        warn!("cancel of uncached characteristic discovery failed: {e:?}");
-                    }
-                });
-                await_or_cancel(
-                    "cached characteristic discovery",
-                    service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Cached)?,
-                    GATT_FALLBACK_TIMEOUT,
-                )
-                .await?
-            }
-        };
+        // Never uncached. Once Windows has the device in its cache, an uncached query for a service
+        // whose characteristics have a user description (0x2901) never completes: the declarations
+        // are read and answered, the descriptions are never asked for. With nothing cached, this
+        // mode asks the device anyway.
+        let async_result = await_or_cancel(
+            "characteristic discovery",
+            service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Cached)?,
+            GATT_QUERY_TIMEOUT,
+        )
+        .await?;
 
         match async_result.Status() {
             Ok(GattCommunicationStatus::Success) => {
@@ -248,27 +221,12 @@ impl BLEDevice {
     pub async fn get_characteristic_descriptors(
         characteristic: &GattCharacteristic,
     ) -> Result<Vec<GattDescriptor>> {
-        let uncached_op =
-            characteristic.GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Uncached)?;
-        let async_result = match timeout(GATT_CACHE_TIMEOUT, uncached_op.clone().into_future())
-            .await
-        {
-            Ok(result) => result?,
-            Err(_) => {
-                warn!("Uncached descriptor discovery timed out, falling back to cached mode");
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = uncached_op.Cancel() {
-                        warn!("cancel of uncached descriptor discovery failed: {e:?}");
-                    }
-                });
-                await_or_cancel(
-                    "cached descriptor discovery",
-                    characteristic.GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Cached)?,
-                    GATT_FALLBACK_TIMEOUT,
-                )
-                .await?
-            }
-        };
+        let async_result = await_or_cancel(
+            "descriptor discovery",
+            characteristic.GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Cached)?,
+            GATT_QUERY_TIMEOUT,
+        )
+        .await?;
         let status = async_result.Status();
         if status == Ok(GattCommunicationStatus::Success) {
             let results = async_result.Descriptors()?;
